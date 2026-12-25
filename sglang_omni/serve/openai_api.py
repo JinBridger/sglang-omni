@@ -83,7 +83,10 @@ from sglang_omni.proto.session import SessionLimits
 from sglang_omni.scheduling.types import SpecTokensDetailsDict
 from sglang_omni.serve.diarizations import register_diarizations
 from sglang_omni.serve.music_edit import register_music_edit
-from sglang_omni.serve.music_generation import register_music_generation
+from sglang_omni.serve.music_generation import (
+    register_music_generation,
+    register_music_render,
+)
 from sglang_omni.serve.music_separation import register_music_separation
 from sglang_omni.serve.music_transcription import register_music_transcription
 from sglang_omni.serve.openai_errors import generation_error_status_code
@@ -384,7 +387,9 @@ def create_app(
     register_transcriptions(app)
     register_diarizations(app)
     register_translations(app)
-    if "HeartMoEForConditionalGeneration" in app.state.architectures:
+    if "HeartRenderForConditionalGeneration" in app.state.architectures:
+        register_music_render(app)
+    elif "HeartMoEForConditionalGeneration" in app.state.architectures:
         register_music_generation(app)
     else:
         pass

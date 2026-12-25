@@ -21,6 +21,7 @@ PACKAGE = "sglang_omni.models.heartmoe"
 class ARFactoryArgs(FactoryArgs):
     max_abc_tokens: int = Field(default=4096, ge=1, le=4096)
     abc_temperature: float = Field(default=0.7, ge=0, allow_inf_nan=False)
+    render_mabc: bool = False
 
 
 class ARStageConfig(EngineStageConfig):
@@ -41,12 +42,13 @@ class CodecStageConfig(StageConfig):
     factory: CodecFactoryArgs = Field(default_factory=CodecFactoryArgs)
 
 
-def stages() -> list[StageConfig]:
+def stages(*, render_mabc: bool = False) -> list[StageConfig]:
     return [
         ARStageConfig(
             name="heartmoe_ar",
             process="heartmoe_ar",
             factory_path=f"{PACKAGE}.engine.create_ar_executor",
+            factory=ARFactoryArgs(render_mabc=render_mabc),
             gpu=0,
             next="heartcodec",
             stream_to=["heartcodec"],
@@ -126,4 +128,16 @@ class HeartMoEPipelineConfig(PipelineConfig):
             pass
 
 
+class HeartRenderPipelineConfig(HeartMoEPipelineConfig):
+    """Render an entire supplied multi-track score with Template 13."""
+
+    architecture: ClassVar[str] = "HeartRenderForConditionalGeneration"
+    max_speech_input_chars: ClassVar[int | None] = None
+    supported_speech_fields: ClassVar[frozenset[str]] = frozenset(
+        {"input", "instructions", "seed", "max_new_tokens"}
+    )
+    stages: list[StageConfig] = Field(default_factory=lambda: stages(render_mabc=True))
+
+
 EntryClass = HeartMoEPipelineConfig
+Variants = {"heartrender": HeartRenderPipelineConfig}

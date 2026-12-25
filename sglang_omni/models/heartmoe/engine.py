@@ -51,6 +51,7 @@ class HeartMoEEngineBuilder(TtsEngineBuilder[HeartMoERequest]):
         max_abc_tokens: int,
         abc_temperature: float,
         *,
+        render_mabc: bool,
         tp_rank: int = 0,
         tp_size: int = 1,
         nccl_port: int | None = None,
@@ -63,6 +64,7 @@ class HeartMoEEngineBuilder(TtsEngineBuilder[HeartMoERequest]):
             pass
         self.max_abc_tokens = max_abc_tokens
         self.abc_temperature = abc_temperature
+        self.render_mabc = render_mabc
         self.tp_rank = tp_rank
         self.tp_size = tp_size
         self.nccl_port = nccl_port
@@ -200,6 +202,7 @@ class HeartMoEEngineBuilder(TtsEngineBuilder[HeartMoERequest]):
                 tokenizer=tokenizer,
                 context_length=self.context_length,
                 max_abc_tokens=self.max_abc_tokens,
+                render_mabc=self.render_mabc,
             ),
             build_result,
         )
@@ -221,6 +224,7 @@ def create_ar_executor(
     *,
     max_abc_tokens: int,
     abc_temperature: float,
+    render_mabc: bool,
     gpu_id: int | None = None,
     device: str | None = None,
     tp_rank: int = 0,
@@ -231,6 +235,7 @@ def create_ar_executor(
     builder = HeartMoEEngineBuilder(
         max_abc_tokens,
         abc_temperature,
+        render_mabc=render_mabc,
         tp_rank=tp_rank,
         tp_size=tp_size,
         nccl_port=nccl_port,

@@ -2,6 +2,7 @@
 """HeartMoE music request validation and audio responses."""
 
 import asyncio
+import json
 import logging
 import uuid
 from dataclasses import replace
@@ -22,6 +23,7 @@ from pydantic import (
 
 from sglang_omni.client.client import Client
 from sglang_omni.client.types import GenerateRequest, SpeechResult
+from sglang_omni.models.heartmoe.heartrender import normalize_mabc
 from sglang_omni.serve.music_audio import music_generation_error, require_music_json
 from sglang_omni.serve.music_streaming import music_audio_response
 from sglang_omni.serve.speech_errors import (
@@ -50,6 +52,11 @@ MusicDurationSeconds = Annotated[
     float,
     Field(strict=True, ge=0.08, le=600, allow_inf_nan=False),
 ]
+
+
+def music_frame_count(duration_seconds: float) -> int:
+    """Round down to complete codec frames without losing exact decimal boundaries."""
+    return int(Decimal(str(duration_seconds)) / HEARTMOE_FRAME_DURATION_SECONDS)
 
 
 class MusicGenerationRequest(BaseModel):
@@ -145,9 +152,7 @@ class MusicGenerationRequest(BaseModel):
                     f"{prefix}max_duration must be a finite number between 0.08 and 600 seconds",
                     param=f"{prefix}max_duration",
                 ) from error
-            parameters["max_new_tokens"] = int(
-                Decimal(str(duration_seconds)) / HEARTMOE_FRAME_DURATION_SECONDS
-            )
+            parameters["max_new_tokens"] = music_frame_count(duration_seconds)
         try:
             prepared = speech_service.parse_generation_request(payload)
         except SpeechAPIError as error:
@@ -171,6 +176,66 @@ class MusicGenerationRequest(BaseModel):
                 }
             ),
         )
+
+
+class HeartRenderRequest(BaseModel):
+    """Render a complete multi-track score with inline lyrics using Template 13."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    mabc: str
+    style: str | dict[str, JsonValue] | None = Field(
+        default=None, description="Style text or a JSON object of musical tags."
+    )
+    seed: int | None = Field(default=None, ge=0, lt=2**64)
+    max_duration: MusicDurationSeconds | None = Field(
+        default=None,
+        description="Maximum audio duration in seconds, rounded down to 0.08-second frames. Defaults to the available context up to 600 seconds.",
+    )
+
+    def prepare_generation(
+        self, speech_service: SpeechRequestValidator
+    ) -> PreparedSpeechRequest:
+        try:
+            score = normalize_mabc(self.mabc)
+        except ValueError as error:
+            raise bad_request(str(error), param="mabc") from error
+        style = (
+            json.dumps(self.style, ensure_ascii=False)
+            if isinstance(self.style, dict)
+            else self.style
+        )
+        if style and "<|" in style:
+            raise bad_request("style contains a reserved token marker", param="style")
+        else:
+            pass
+        prepared = speech_service.parse_generation_request(
+            {
+                "input": score,
+                "instructions": style,
+                "seed": self.seed,
+                "max_new_tokens": (
+                    music_frame_count(self.max_duration)
+                    if self.max_duration is not None
+                    else None
+                ),
+            }
+        )
+        return replace(
+            prepared,
+            request=prepared.request.model_copy(update={"task_type": "HeartRender"}),
+        )
+
+
+def register_music_render(app: FastAPI) -> None:
+    @app.post("/v1/music/generate", dependencies=[Depends(require_music_json)])
+    async def render_music(request: Request, body: HeartRenderRequest) -> Response:
+        try:
+            prepared = await asyncio.to_thread(
+                body.prepare_generation, app.state.speech_service
+            )
+        except SpeechAPIError as error:
+            return speech_error_response(error)
+        return await create_music_response(request, prepared)
 
 
 def register_music_generation(app: FastAPI) -> None:

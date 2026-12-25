@@ -24,6 +24,7 @@ MUSIC_BAD_REQUEST_MARKERS = (
     "HeartMoE Cover requires",
     "HeartMoE Cover score contains",
     "HeartMoE score is only supported",
+    "HeartRender mabc",
 )
 
 

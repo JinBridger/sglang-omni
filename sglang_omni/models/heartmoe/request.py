@@ -11,6 +11,7 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from transformers import PreTrainedTokenizerBase
 
+from sglang_omni.models.heartmoe.heartrender import RENDER_PROMPT_TEMPLATE
 from sglang_omni.proto.request import StagePayload
 from sglang_omni.sampling.seed import derive_sampling_seed
 from sglang_omni.scheduling.message import OutgoingMessage
@@ -24,6 +25,7 @@ AUDIO_END = 248073
 AUDIO_PLACEHOLDER = 248074
 CODEBOOK_SIZE = 8192
 FRAMES_PER_SECOND = 12.5
+MAX_AUDIO_FRAMES = 7500
 HeartMoETask = Literal["Direct", "PlanFull", "PlanMelody", "Cover", "Instrumental"]
 SYSTEM_PROMPT = "你是音乐生成模型。根据给定条件生成完整歌曲，遵循指定的输出顺序、ABC 类型和模态边界。"
 INSTRUMENTAL_SYSTEM_PROMPT = (
@@ -62,7 +64,7 @@ RESERVED_MARKERS = (
 
 class SamplingOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    max_new_tokens: int = Field(default=375, ge=1, le=7500)
+    max_new_tokens: int = Field(default=375, ge=1, le=MAX_AUDIO_FRAMES)
     seed: int = Field(default=20261105, ge=0, lt=2**64)
     temperature: float = Field(default=0.8, ge=0)
     top_k: int = Field(default=50, ge=0, le=CODEBOOK_SIZE + 1)
@@ -85,6 +87,13 @@ class HeartMoERequest(SGLangARRequestData):
     max_abc_tokens: int = 0
 
 
+def style_block(style: str, *, required: bool = False) -> str:
+    if required or style.strip():
+        return f"<|style_start|>{style}<|style_end|>\n"
+    else:
+        return ""
+
+
 def render_prompt(lyrics: str, style: str, task_type: HeartMoETask = "PlanFull") -> str:
     if not lyrics.strip():
         raise ValueError("HeartMoE lyrics must contain text or '[Instrumental]'")
@@ -99,11 +108,7 @@ def render_prompt(lyrics: str, style: str, task_type: HeartMoETask = "PlanFull")
         system_prompt = COVER_SYSTEM_PROMPT
     else:
         system_prompt = SYSTEM_PROMPT
-    style_prompt = (
-        f"<|style_start|>{style}<|style_end|>\n"
-        if style.strip() or task_type == "Instrumental"
-        else ""
-    )
+    style_prompt = style_block(style, required=task_type == "Instrumental")
     return (
         f"<|im_start|>system\n{system_prompt}<|im_end|>\n"
         f"<|im_start|>user\n{TASK_INSTRUCTIONS[task_type]}\n"
@@ -117,6 +122,8 @@ def build_request(
     tokenizer: PreTrainedTokenizerBase,
     context_length: int,
     max_abc_tokens: int,
+    *,
+    render_mabc: bool = False,
 ) -> HeartMoERequest:
     speech = payload.request.metadata.get("tts_params")
     if not isinstance(speech, dict) or not isinstance(payload.request.inputs, str):
@@ -151,19 +158,32 @@ def build_request(
         sampling.setdefault("first_codebook_temperature", sampling["temperature"])
     else:
         pass
-    options = SamplingOptions.model_validate(sampling)
-    task_type = TypeAdapter(HeartMoETask).validate_python(
-        "PlanFull" if speech.get("task_type") is None else speech["task_type"]
-    )
-    prompt = render_prompt(
-        payload.request.inputs, speech.get("instructions") or "", task_type
-    )
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
-    score = speech.get("ref_audio")
-    if task_type == "Cover":
-        if not isinstance(score, str) or not score.strip():
+    if render_mabc:
+        if speech.get("task_type") != "HeartRender":
+            raise ValueError("HeartRender requires a /v1/music/generate mabc request")
+        else:
+            prompt = RENDER_PROMPT_TEMPLATE.format(
+                style_prompt=style_block(speech.get("instructions") or "")
+            )
+            score = payload.request.inputs
+            starts_with_audio = True
+    else:
+        task_type = TypeAdapter(HeartMoETask).validate_python(
+            "PlanFull" if speech.get("task_type") is None else speech["task_type"]
+        )
+        prompt = render_prompt(
+            payload.request.inputs, speech.get("instructions") or "", task_type
+        )
+        score = speech.get("ref_audio")
+        if task_type == "Cover" and (not isinstance(score, str) or not score.strip()):
             raise ValueError("HeartMoE Cover requires non-empty ABC text in score")
-        elif any(marker in score for marker in RESERVED_MARKERS):
+        elif task_type != "Cover" and score is not None:
+            raise ValueError("HeartMoE score is only supported for task_type='Cover'")
+        else:
+            starts_with_audio = task_type in ("Direct", "Cover")
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    if score is not None:
+        if any(marker in score for marker in RESERVED_MARKERS):
             raise ValueError("HeartMoE Cover score contains a reserved marker")
         else:
             prompt_ids += (
@@ -172,11 +192,18 @@ def build_request(
                 + [ABC_END, AUDIO_START]
             )
             prompt += f"<|music_abc_start|>{score}<|music_abc_end|>"
-    elif score is not None:
-        raise ValueError("HeartMoE score is only supported for task_type='Cover'")
     else:
-        prompt_ids.append(AUDIO_START if task_type == "Direct" else ABC_START)
-    starts_with_audio = task_type in ("Direct", "Cover")
+        prompt_ids.append(AUDIO_START if starts_with_audio else ABC_START)
+    if render_mabc:
+        available_frames = context_length - len(prompt_ids) - 1
+        if available_frames < 1:
+            raise ValueError("HeartRender mabc leaves no room for audio frames")
+        else:
+            requested_frames = sampling.get("max_new_tokens", MAX_AUDIO_FRAMES)
+            sampling["max_new_tokens"] = min(requested_frames, available_frames)
+    else:
+        pass
+    options = SamplingOptions.model_validate(sampling)
     generation_tokens = options.max_new_tokens
     if starts_with_audio:
         max_abc_tokens = 0
